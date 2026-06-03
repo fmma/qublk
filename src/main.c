@@ -11,6 +11,8 @@
 
 #include <libxnvme.h>
 
+#include <homic.h>
+
 #include "ctrl.h"
 #include "io.h"
 #include "qublk.h"
@@ -39,6 +41,7 @@ static const struct option qublk_opts[] = {
 	{"dev-id", required_argument, NULL, 'i'},
 	{"max-io-bytes", required_argument, NULL, 'm'},
 	{"nr-queues", required_argument, NULL, 'q'},
+	{"homi", required_argument, NULL, 'H'},
 	{"help", no_argument, NULL, 'h'},
 	{0},
 };
@@ -54,7 +57,9 @@ usage(const char *prog)
 		"  --depth N      per-queue depth, power of 2 (default: 64)\n"
 		"  --dev-id N     requested ublk dev id (default: -1 / auto)\n"
 		"  --max-io-bytes N  per-IO buffer size (default: min(1MiB, MDTS))\n"
-		"  --nr-queues N  number of ublk hardware queues (default: 1)\n",
+		"  --nr-queues N  number of ublk hardware queues (default: 1)\n"
+		"  --homi SOCK    attach I/O qpairs from a HOMI daemon at SOCK instead\n"
+		"                 of opening the controller (forces the upcie backend)\n",
 		prog);
 }
 
@@ -69,13 +74,14 @@ main(int argc, char **argv)
 		.flags = UBLK_F_CMD_IOCTL_ENCODE,
 	};
 	struct xnvme_opts xopts;
-	const char *uri = NULL, *be = NULL;
+	const char *uri = NULL, *be = NULL, *homi_sock = NULL;
+	char *homi_descpath = NULL;
 	sigset_t blk;
 	uint64_t feat = 0;
 	uint32_t want_max_io = 0, cap_max;
 	int c, sig;
 
-	while ((c = getopt_long(argc, argv, "u:b:d:i:m:q:h", qublk_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "u:b:d:i:m:q:H:h", qublk_opts, NULL)) != -1) {
 		switch (c) {
 		case 'u':
 			uri = optarg;
@@ -94,6 +100,9 @@ main(int argc, char **argv)
 			break;
 		case 'q':
 			dev.nr_queues = (uint16_t)atoi(optarg);
+			break;
+		case 'H':
+			homi_sock = optarg;
 			break;
 		case 'h':
 			usage(argv[0]);
@@ -123,7 +132,25 @@ main(int argc, char **argv)
 		xopts.be = be;
 	}
 
+	if (homi_sock) {
+		if (homic_connect((char *)homi_sock)) {
+			fprintf(stderr, "qublk: homic_connect(%s) failed\n", homi_sock);
+			return 1;
+		}
+		unsigned nqpairs = dev.nr_queues + 1; /* one sync qpair + one per ublk queue */
+		if (homic_attach_qpair((char *)uri, nqpairs, &homi_descpath)) {
+			fprintf(stderr, "qublk: homic_attach_qpair(%s) failed\n", uri);
+			return 1;
+		}
+		setenv("XNVME_UPCIE_ATTACH", homi_descpath, 1);
+		xopts.be = "upcie";
+		fprintf(stderr, "qublk: attached %u HOMI qpairs via %s\n", nqpairs, homi_sock);
+	}
+
 	dev.xdev = xnvme_dev_open(uri, &xopts);
+	if (homi_sock) {
+		unsetenv("XNVME_UPCIE_ATTACH");
+	}
 	if (!dev.xdev) {
 		fprintf(stderr, "xnvme_dev_open(%s): %s\n", uri, strerror(errno));
 		return 1;
