@@ -20,11 +20,12 @@ cc = meson.get_compiler('c')
 dep_xnvme = dependency('xnvme', required: true)
 dep_uring = dependency('liburing', version: '>=2.3', required: true)
 dep_thread = dependency('threads')
+dep_homic = dependency('homic', required: true)
 
 if not cc.has_header('linux/ublk_cmd.h')
   error('linux/ublk_cmd.h not found; kernel headers >= 6.0 required')
 endif
 
-deps = [dep_xnvme, dep_uring, dep_thread]
+deps = [dep_xnvme, dep_uring, dep_thread, dep_homic]
 
 subdir('src')
