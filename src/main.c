@@ -12,10 +12,15 @@
 #include <libxnvme.h>
 
 #include <homic.h>
+#include <homi_proto.h>
 
 #include "ctrl.h"
 #include "io.h"
 #include "qublk.h"
+
+/* SQ entry, CQ entry, and one PRP-list page per outstanding command. */
+#define QUBLK_HEAP_PER_CMD (64 + 16 + 4096)
+#define QUBLK_HEAP_MIN_NBYTES (32UL << 20)
 
 static bool
 is_pow2(uint32_t v)
@@ -41,6 +46,7 @@ static const struct option qublk_opts[] = {
 	{"max-io-bytes", required_argument, NULL, 'm'},
 	{"nr-queues", required_argument, NULL, 'q'},
 	{"homi", required_argument, NULL, 'H'},
+	{"shm-id", required_argument, NULL, 'S'},
 	{"help", no_argument, NULL, 'h'},
 	{0},
 };
@@ -57,9 +63,10 @@ usage(const char *prog)
 		"  --dev-id N     requested ublk dev id (default: -1 / auto)\n"
 		"  --max-io-bytes N  per-IO buffer size (default: min(1MiB, MDTS))\n"
 		"  --nr-queues N  number of ublk hardware queues (default: 1)\n"
-		"  --homi SOCK    attach I/O qpairs from a HOMI daemon at SOCK instead\n"
-		"                 of opening the controller (forces the upcie backend)\n",
-		prog);
+		"  --homi SOCK    join the multi-process group of the HOMI daemon at\n"
+		"                 SOCK instead of owning the controller (forces upcie)\n"
+		"  --shm-id ID    multi-process group to join (default %u)\n",
+		prog, HOMI_DEFAULT_SHM_ID);
 }
 
 int
@@ -74,13 +81,13 @@ main(int argc, char **argv)
 	};
 	struct xnvme_opts xopts;
 	const char *uri = NULL, *be = NULL, *homi_sock = NULL;
-	char *homi_descpath = NULL;
+	uint32_t shm_id = HOMI_DEFAULT_SHM_ID;
 	sigset_t blk;
 	uint64_t feat = 0;
 	uint32_t want_max_io = 0, cap_max;
 	int c, sig;
 
-	while ((c = getopt_long(argc, argv, "b:d:i:m:q:H:h", qublk_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "b:d:i:m:q:H:S:h", qublk_opts, NULL)) != -1) {
 		switch (c) {
 		case 'b':
 			be = optarg;
@@ -99,6 +106,9 @@ main(int argc, char **argv)
 			break;
 		case 'H':
 			homi_sock = optarg;
+			break;
+		case 'S':
+			shm_id = (uint32_t)strtoul(optarg, NULL, 0);
 			break;
 		case 'h':
 			usage(argv[0]);
@@ -134,20 +144,32 @@ main(int argc, char **argv)
 			fprintf(stderr, "qublk: homic_connect(%s) failed\n", homi_sock);
 			return 1;
 		}
-		unsigned nqpairs = dev.nr_queues + 1; /* one sync qpair + one per ublk queue */
-		if (homic_attach_qpair((char *)uri, nqpairs, &homi_descpath)) {
-			fprintf(stderr, "qublk: homic_attach_qpair(%s) failed\n", uri);
-			return 1;
+		/* The daemon owns the controller as primary of this group; joining
+		 * it as a secondary is what keeps qublk off the controller.
+		 *
+		 * Size the private DMA heap to what this configuration allocates
+		 * from it: one I/O buffer per in-flight command, plus the SQ/CQ
+		 * rings and PRP lists behind them. max_io_buf is not known until
+		 * the geometry is read, so use the pre-open upper bound. xNVMe
+		 * would otherwise default to 1 GiB, which does not multiply
+		 * across the processes sharing the hugepages. */
+		uint64_t io_est = want_max_io ? want_max_io : (1u << 20);
+		uint64_t heap = (uint64_t)dev.nr_queues * dev.depth * io_est;
+
+		heap += (uint64_t)(dev.nr_queues + 1) * dev.depth * QUBLK_HEAP_PER_CMD;
+		heap += heap / 4;
+		if (heap < QUBLK_HEAP_MIN_NBYTES) {
+			heap = QUBLK_HEAP_MIN_NBYTES;
 		}
-		setenv("XNVME_UPCIE_ATTACH", homi_descpath, 1);
+
 		xopts.be = "upcie";
-		fprintf(stderr, "qublk: attached %u HOMI qpairs via %s\n", nqpairs, homi_sock);
+		xopts.shm_id = shm_id;
+		xopts.host_heap_size = heap;
+		fprintf(stderr, "qublk: joining HOMI shm_id=%u via %s (heap %llu MiB)\n",
+			shm_id, homi_sock, (unsigned long long)(heap >> 20));
 	}
 
 	dev.xdev = xnvme_dev_open(uri, &xopts);
-	if (homi_sock) {
-		unsetenv("XNVME_UPCIE_ATTACH");
-	}
 	if (!dev.xdev) {
 		fprintf(stderr, "xnvme_dev_open(%s): %s\n", uri, strerror(errno));
 		return 1;
